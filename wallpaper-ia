@@ -1,0 +1,374 @@
+#!/usr/bin/python3 -I
+"""wallpaper-ia — transforma qualquer imagem (link ou arquivo) em papel de fundo 4K.
+
+Uso:
+  wallpaper-ia LINK_OU_ARQUIVO [opções]
+  wallpaper-ia                      (sem nada: abre uma janelinha para colar o link)
+
+Funciona com:
+  - pins do Pinterest (pega a imagem original, na maior resolução)
+  - links diretos de imagem (.jpg, .png, .webp…)
+  - qualquer página que tenha imagem de capa (og:image)
+  - arquivos no computador
+
+Passos: baixa -> gira para a horizontal se estiver em pé -> amplia com IA
+(Real-ESRGAN, na placa de vídeo) -> corta para preencher 3840x2160 ->
+salva em ~/Imagens/Wallpapers -> aplica como papel de fundo.
+
+Quando a imagem está em pé, abre uma janela com prévias para você escolher
+o lado: girar para a direita, girar para a esquerda ou manter em pé.
+
+Opções:
+  --lado LADO       pula a pergunta: direita, esquerda ou em-pe
+  --nao-girar       o mesmo que --lado em-pe
+  --nao-aplicar     só salva o arquivo, sem trocar o papel de fundo
+  --anime           usa o modelo de IA para desenhos/anime (traço mais limpo)
+  --nome NOME       nome do arquivo final (sem extensão)
+  --largura N       largura final (padrão 3840; a altura segue 16:9)
+"""
+
+import argparse
+import html
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+from PIL import Image
+
+HOME = Path.home()
+DATA = HOME / '.local/share/wallpaper-ia'
+ESRGAN = DATA / 'realesrgan-ncnn-vulkan'
+MODELS = DATA / 'models'
+OUT_DIR = HOME / 'Imagens/Wallpapers'
+UA = ('Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 '
+      '(KHTML, like Gecko) Chrome/130 Safari/537.36')
+
+GUI = False  # True quando aberto pelo menu (mostra janelas em vez de texto)
+
+
+def info(msg):
+    print(msg, flush=True)
+
+
+def fail(msg):
+    if GUI:
+        subprocess.run(['zenity', '--error', '--title=Wallpaper IA', f'--text={msg}'])
+    sys.exit(f'Erro: {msg}')
+
+
+def fetch(url, max_bytes=60 * 1024 * 1024):
+    req = urllib.request.Request(url, headers={'User-Agent': UA, 'Accept-Language': 'pt-BR,pt;q=0.9'})
+    with urllib.request.urlopen(req, timeout=40) as r:
+        data = r.read(max_bytes + 1)
+        if len(data) > max_bytes:
+            fail('o arquivo é grande demais (mais de 60 MB).')
+        return data, r.headers.get_content_type(), r.geturl()
+
+
+def pinterest_best(page):
+    """Melhor imagem de um pin: 'originals' > maior tamanho NNNx."""
+    urls = re.findall(r'https://i\.pinimg\.com/[^"\'\\\s]+?\.(?:jpg|jpeg|png|webp|gif)', page)
+    if not urls:
+        return None
+    # A imagem principal do pin é a que mais se repete no tamanho 736x.
+    main = {}
+    for u in urls:
+        m = re.match(r'https://i\.pinimg\.com/[^/]+/(.+)$', u)
+        if m:
+            main[m.group(1)] = main.get(m.group(1), 0) + 1
+    path = max(main, key=main.get)
+    for size in ('originals', '1200x', '736x', '564x', '474x'):
+        cand = f'https://i.pinimg.com/{size}/{path}'
+        if cand in urls or size in ('originals', '1200x', '736x'):
+            yield cand
+
+
+def resolve(source, tmp):
+    """Devolve o caminho de um arquivo de imagem local para 'source'."""
+    p = Path(os.path.expanduser(source))
+    if p.exists():
+        return p, p.stem
+
+    if not re.match(r'https?://', source):
+        fail(f'não reconheci "{source}" como link nem como arquivo.')
+
+    host = urllib.parse.urlparse(source).netloc
+    info(f'Baixando {source} …')
+    data, ctype, final = fetch(source)
+
+    candidates = []
+    name = 'imagem'
+    if ctype.startswith('image/'):
+        dest = tmp / 'entrada'
+        dest.write_bytes(data)
+        name = Path(urllib.parse.urlparse(final).path).stem or name
+        return dest, name
+
+    page = data.decode('utf-8', 'replace')
+    if 'pinterest' in host or 'pin.it' in host:
+        pin = re.search(r'/pin/(\d+)', final)
+        name = f'pin-{pin.group(1)}' if pin else 'pinterest'
+        candidates = list(pinterest_best(page) or [])
+    for prop in ('og:image', 'twitter:image'):
+        for m in re.finditer(r'<meta[^>]+(?:property|name)=["\']%s(?::src)?["\'][^>]*>' % prop, page):
+            c = re.search(r'content=["\']([^"\']+)', m.group(0))
+            if c:
+                candidates.append(urllib.parse.urljoin(final, html.unescape(c.group(1))))
+    if name == 'imagem':
+        t = re.search(r'<title[^>]*>([^<]{1,80})', page)
+        if t:
+            name = t.group(1)
+
+    for url in candidates:
+        try:
+            info(f'Imagem encontrada: {url}')
+            data, ctype, _ = fetch(url)
+            if ctype.startswith('image/') or data[:4] in (b'\xff\xd8\xff\xe0', b'\x89PNG') or data[:3] == b'\xff\xd8\xff':
+                dest = tmp / 'entrada'
+                dest.write_bytes(data)
+                return dest, name
+        except Exception as e:  # tenta a próxima
+            info(f'  não deu ({e}), tentando outra…')
+    fail('não achei nenhuma imagem nesse link.')
+
+
+def slug(s):
+    s = re.sub(r'[^\w-]+', '-', s.lower(), flags=re.UNICODE).strip('-')
+    return s[:60] or 'imagem'
+
+
+def upscale(img, need, tmp, anime):
+    """Amplia com Real-ESRGAN (x4) quando a imagem é menor que a tela."""
+    if need <= 1.0:
+        info('A imagem já é grande o bastante, sem ampliação.')
+        return img
+    if not ESRGAN.exists():
+        info('Real-ESRGAN não encontrado; ampliando sem IA.')
+        return img
+    model = 'realesrgan-x4plus-anime' if anime else 'realesrgan-x4plus'
+    src, dst = tmp / 'in.png', tmp / 'out.png'
+    img.save(src)
+    passes = 2 if need > 4.5 else 1
+    for i in range(passes):
+        info(f'Ampliando 4x com IA ({model}){f" — passada {i + 1}/2" if passes > 1 else ""}…')
+        r = subprocess.run([str(ESRGAN), '-i', str(src), '-o', str(dst), '-n', model, '-m', str(MODELS)],
+                           capture_output=True, text=True)
+        if r.returncode != 0 or not dst.exists():
+            info('A ampliação com IA falhou; seguindo sem IA.\n' + r.stderr[-400:])
+            return img
+        src, dst = dst, tmp / f'out{i}.png'
+    return Image.open(src).convert('RGB')
+
+
+def edge_color(img):
+    px = img.convert('RGB').load()
+    w, h = img.size
+    border = [px[x, y] for y in range(0, h, 4) for x in (*range(0, min(20, w)), *range(max(0, w - 20), w))]
+    border.sort(key=sum)
+    dark = border[: max(1, len(border) // 2)]
+    return tuple(sorted(c[i] for c in dark)[len(dark) // 2] for i in range(3))
+
+
+def compose(img, W, H, rotate):
+    w, h = img.size
+    if rotate:
+        # cobre a tela inteira e corta o que sobrar, centralizado
+        s = max(W / w, H / h)
+        img = img.resize((round(w * s), round(h * s)), Image.LANCZOS)
+        x, y = (img.width - W) // 2, (img.height - H) // 2
+        return img.crop((x, y, x + W, y + H))
+    # em pé: altura cheia, centralizada, laterais esfumadas no fundo
+    s = H / h
+    nw = min(W, round(w * s))
+    img = img.resize((nw, H), Image.LANCZOS)
+    canvas = Image.new('RGB', (W, H), edge_color(img))
+    f = min(220, nw // 4)
+    row = [255] * nw
+    for i in range(f):
+        v = round(255 * (i / max(1, f - 1)) ** 1.5)
+        row[i] = v
+        row[nw - 1 - i] = v
+    mask = Image.new('L', (nw, 1))
+    mask.putdata(row)
+    canvas.paste(img, ((W - nw) // 2, 0), mask.resize((nw, H)))
+    return canvas
+
+
+SIDES = (
+    ('direita', 'Girar para a direita', -90),
+    ('esquerda', 'Girar para a esquerda', 90),
+    ('em-pe', 'Manter em pé', 0),
+)
+
+
+def has_display():
+    return bool(os.environ.get('WAYLAND_DISPLAY') or os.environ.get('DISPLAY'))
+
+
+def choose_side(img, tmp):
+    """Mostra uma prévia de cada opção e devolve a escolhida (ou None)."""
+    previews = []
+    for key, label, angle in SIDES:
+        im = img.rotate(angle, expand=True) if angle else img
+        path = tmp / f'previa-{key}.png'
+        compose(im, 640, 360, rotate=bool(angle)).save(path)
+        previews.append((key, label, path))
+
+    import gi
+    gi.require_version('Gtk', '4.0')
+    gi.require_version('Adw', '1')
+    from gi.repository import Adw, Gio, Gtk
+
+    result = {}
+    app = Adw.Application(application_id='local.wallpaperia.WallpaperIA',
+                          flags=Gio.ApplicationFlags.NON_UNIQUE)
+
+    def on_activate(app):
+        win = Adw.ApplicationWindow(application=app, title='Wallpaper IA',
+                                    default_width=1160, default_height=420)
+        view = Adw.ToolbarView()
+        view.add_top_bar(Adw.HeaderBar())
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18,
+                      margin_top=12, margin_bottom=24, margin_start=24, margin_end=24)
+        title = Gtk.Label(label='Para qual lado virar a imagem?')
+        title.add_css_class('title-2')
+        sub = Gtk.Label(label='Clique na prévia que preferir. A versão final sai em 4K, ampliada com IA.')
+        sub.add_css_class('dim-label')
+        row = Gtk.Box(spacing=18, homogeneous=True)
+
+        def pick(_btn, key):
+            result['side'] = key
+            win.close()
+
+        for key, label, path in previews:
+            inner = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+            pic = Gtk.Picture.new_for_filename(str(path))
+            pic.set_content_fit(Gtk.ContentFit.CONTAIN)
+            pic.set_size_request(352, 198)
+            pic.add_css_class('card')
+            lbl = Gtk.Label(label=label)
+            lbl.add_css_class('heading')
+            inner.append(pic)
+            inner.append(lbl)
+            btn = Gtk.Button(child=inner)
+            btn.add_css_class('flat')
+            btn.connect('clicked', pick, key)
+            row.append(btn)
+
+        box.append(title)
+        box.append(sub)
+        box.append(row)
+        view.set_content(box)
+        win.set_content(view)
+
+        keys = Gtk.EventControllerKey()
+        keys.connect('key-pressed', lambda _c, kv, _k, _s: kv == 0xff1b and (win.close() or True))
+        win.add_controller(keys)
+        win.present()
+
+    app.connect('activate', on_activate)
+    app.run([])
+    return result.get('side')
+
+
+def apply_wallpaper(path):
+    uri = path.as_uri()
+    for schema, key in (('org.gnome.desktop.background', 'picture-uri'),
+                        ('org.gnome.desktop.background', 'picture-uri-dark'),
+                        ('org.gnome.desktop.screensaver', 'picture-uri')):
+        subprocess.run(['gsettings', 'set', schema, key, uri], check=False)
+    subprocess.run(['gsettings', 'set', 'org.gnome.desktop.background', 'picture-options', 'zoom'], check=False)
+
+
+def ask_link():
+    r = subprocess.run(['zenity', '--entry', '--title=Wallpaper IA', '--width=520',
+                        '--text=Cole o link da imagem (Pinterest, imagem direta ou página):'],
+                       capture_output=True, text=True)
+    return r.stdout.strip() if r.returncode == 0 else None
+
+
+def main():
+    global GUI
+    ap = argparse.ArgumentParser(description='Transforma qualquer imagem em papel de fundo 4K com IA.')
+    ap.add_argument('fonte', nargs='?', help='link ou arquivo da imagem')
+    ap.add_argument('--lado', choices=[k for k, _, _ in SIDES], help='pula a pergunta do lado')
+    ap.add_argument('--nao-girar', action='store_true', help='o mesmo que --lado em-pe')
+    ap.add_argument('--nao-aplicar', action='store_true', help='só salva, não troca o papel de fundo')
+    ap.add_argument('--anime', action='store_true', help='modelo de IA para desenhos/anime')
+    ap.add_argument('--nome', help='nome do arquivo final')
+    ap.add_argument('--largura', type=int, default=3840, help='largura final (padrão 3840)')
+    a = ap.parse_args()
+
+    if not a.fonte:
+        GUI = True
+        a.fonte = ask_link()
+        if not a.fonte:
+            return
+
+    W = a.largura
+    H = round(W * 9 / 16)
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
+
+    with tempfile.TemporaryDirectory(prefix='wallpaper-ia-') as t:
+        tmp = Path(t)
+        src, name = resolve(a.fonte, tmp)
+        try:
+            img = Image.open(src)
+            img.load()
+        except Exception:
+            fail('o link não trouxe uma imagem válida.')
+        img = img.convert('RGB')
+        info(f'Original: {img.width}x{img.height}')
+
+        rotate = False
+        if img.height > img.width:
+            side = 'em-pe' if a.nao_girar else a.lado
+            if not side:
+                if has_display():
+                    info('Está em pé: escolha o lado na janela de prévia…')
+                    side = choose_side(img, tmp)
+                    if not side:
+                        info('Cancelado.')
+                        return
+                else:
+                    side = 'direita'
+            angle = dict((k, ang) for k, _, ang in SIDES)[side]
+            if angle:
+                info(f'Girando para a {side}.')
+                img = img.rotate(angle, expand=True)
+                rotate = True
+            else:
+                info('Mantendo em pé.')
+
+        if rotate or img.width >= img.height:
+            need = max(W / img.width, H / img.height)
+        else:
+            need = H / img.height
+        img = upscale(img, need, tmp, a.anime)
+        final = compose(img, W, H, rotate or img.width >= img.height)
+
+        base = slug(a.nome or name)
+        out = OUT_DIR / f'{base}-{W}x{H}-ia.png'
+        n = 2
+        while out.exists():
+            out = OUT_DIR / f'{base}-{W}x{H}-ia-{n}.png'
+            n += 1
+        final.save(out, optimize=True)
+        info(f'Salvo em {out}')
+
+    if not a.nao_aplicar:
+        apply_wallpaper(out)
+        info('Aplicado como papel de fundo.')
+    if GUI or os.environ.get('DISPLAY') or os.environ.get('WAYLAND_DISPLAY'):
+        subprocess.run(['notify-send', '-i', str(out), 'Wallpaper IA',
+                        f'Pronto: {out.name}' + ('' if a.nao_aplicar else ' (aplicado)')], check=False)
+
+
+if __name__ == '__main__':
+    main()
